@@ -1,0 +1,113 @@
+name: PR Comment Monitor
+
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  check-comment:
+    if: >
+      github.event.issue.pull_request &&
+      contains(github.event.comment.body, 'Run validation suite')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Acknowledge comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: 'rocket'
+            });
+
+      - name: Post starting status
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: '🚀 **Validation Suite Triggered**\n\nThe Validation_Workflow has been dispatched. Monitoring for results...\n\n_Triggered by @' + context.payload.comment.user.login + '_'
+            });
+
+      - name: Trigger Validation_Workflow
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'Validation_Workflow.yml',
+              ref: 'main',
+              inputs: {
+                pr_number: String(context.issue.number)
+              }
+            });
+
+      - name: Wait for workflow to start
+        run: sleep 15
+
+      - name: Poll workflow and report status
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = context.issue.number;
+
+            // Find the most recent Validation_Workflow run
+            let run = null;
+            for (let attempt = 0; attempt < 5; attempt++) {
+              const runs = await github.rest.actions.listWorkflowRuns({
+                owner, repo,
+                workflow_id: 'Validation_Workflow.yml',
+                per_page: 5
+              });
+              if (runs.data.workflow_runs.length > 0) {
+                run = runs.data.workflow_runs[0];
+                break;
+              }
+              await new Promise(r => setTimeout(r, 10000));
+            }
+
+            if (!run) {
+              await github.rest.issues.createComment({
+                owner, repo,
+                issue_number: prNumber,
+                body: '❌ **Validation Suite Failed**\n\nCould not find the triggered workflow run. Please check the Actions tab manually.'
+              });
+              return;
+            }
+
+            // Poll until completion
+            let status = run.status;
+            let conclusion = run.conclusion;
+            while (status !== 'completed') {
+              await new Promise(r => setTimeout(r, 15000));
+              const updated = await github.rest.actions.getWorkflowRun({
+                owner, repo,
+                run_id: run.id
+              });
+              status = updated.data.status;
+              conclusion = updated.data.conclusion;
+            }
+
+            // Report final status
+            const icon = conclusion === 'success' ? '✅' : '❌';
+            const statusText = conclusion === 'success' ? 'PASSED' : 'FAILED';
+            const body = `${icon} **Validation Suite ${statusText}**\n\n` +
+              `| Detail | Value |\n|--------|-------|\n` +
+              `| **Status** | \`${conclusion}\` |\n` +
+              `| **Run ID** | [${run.id}](${run.html_url}) |\n` +
+              `| **PR** | #${prNumber} |\n` +
+              `| **Triggered by** | @${context.payload.comment.user.login} |\n\n` +
+              `[View full run details](${run.html_url})`;
+
+            await github.rest.issues.createComment({
+              owner, repo,
+              issue_number: prNumber,
+              body: body
+            });
